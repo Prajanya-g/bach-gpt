@@ -1,0 +1,67 @@
+"""Algorithm-level tests: GRPO raises a toy reward; DPO loss is log 2 at the reference."""
+import copy
+import math
+import sys
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from compound import STEP_NOTE  # noqa: E402
+import rl_common as C  # noqa: E402
+import rl_grpo as G  # noqa: E402
+import rl_policy as P  # noqa: E402
+from test_rl_policy import prefix, tiny  # noqa: E402
+
+
+def test_group_advantages():
+    r = torch.tensor([1., 0., 0., 1., 0.5, 0.5, 0.5, 0.5])
+    adv, keep = G.group_advantages(r, 4, "none")
+    assert torch.allclose(adv[:4], torch.tensor([.5, -.5, -.5, .5]))
+    assert keep[:4].all() and not keep[4:].any()
+
+
+def test_grpo_increases_toy_reward():
+    """Toy verifiable reward: fraction of steps that are NOTE events. Must go up."""
+    torch.manual_seed(0)
+    policy = tiny(seed=0)
+    for p_ in policy.parameters():
+        p_.requires_grad_(True)
+    ref = copy.deepcopy(policy)
+    opt = torch.optim.AdamW(policy.parameters(), lr=3e-3)
+    cfg = G.GRPOConfig(kl_beta=0.0, minibatches=2)
+    pre_one = prefix(4)
+    pre = pre_one.repeat_interleave(8, 0)        # 4 prompts x 8 samples
+
+    def reward(ro):
+        return ((ro.steps[..., 0] == STEP_NOTE) & ro.mask).sum(1).float() / ro.mask.sum(1).clamp(min=1)
+
+    with torch.no_grad():
+        before = torch.stack([reward(P.sample(policy, pre, 24)).mean() for _ in range(4)]).mean()
+    for _ in range(25):
+        ro = P.sample(policy, pre, 24)
+        adv, _ = G.group_advantages(reward(ro), 8, "std")
+        G.grpo_update(policy, ref, opt, pre, ro, adv, cfg)
+    with torch.no_grad():
+        after = torch.stack([reward(P.sample(policy, pre, 24)).mean() for _ in range(4)]).mean()
+    assert after > before + 0.15, (before, after)
+
+
+def test_dpo_loss_is_log2_at_reference():
+    g = tiny()
+    pre = prefix(4)
+    ro = P.sample(g, pre, 20)
+    lp = P.sequence_logprob(g, pre, ro.steps, ro.mask).sum(-1)
+    margin = (lp[:2] - lp[:2]) - (lp[2:] - lp[2:])
+    assert math.isclose(float(-F.logsigmoid(0.1 * margin).mean()), math.log(2), rel_tol=1e-6)
+
+
+def test_best_of_n_estimator():
+    out = C.best_of_n([[0.0, 1.0]], ns=(1, 2))
+    assert math.isclose(out["best_of_1"], 0.5) and math.isclose(out["best_of_2"], 1.0)
+    # exhaustive check: k=4, n=2 -> mean of max over all 6 pairs
+    rs = [0.1, 0.4, 0.2, 0.9]
+    import itertools
+    exp = sum(max(p) for p in itertools.combinations(rs, 2)) / 6
+    assert math.isclose(C.best_of_n([rs], ns=(2,))["best_of_2"], exp)

@@ -67,6 +67,9 @@ def _listify(v):
     return list(v)
 
 
+_PROMPT_CACHE: Dict[str, tuple] = {}
+
+
 def load_prompts(source: str = "amaai-lab/MidiCaps", split: str = "train",
                  n_eval: int = 512, exclude_locations: Optional[set] = None,
                  seed: int = 17) -> List[Prompt]:
@@ -76,6 +79,9 @@ def load_prompts(source: str = "amaai-lab/MidiCaps", split: str = "train",
     minus any location in exclude_locations (e.g. files the base model saw).
     split="train": every other usable row.
     """
+    if source in _PROMPT_CACHE:                    # parse the file once per process
+        usable_train, usable_test = (list(x) for x in _PROMPT_CACHE[source])
+        return _split_prompts(usable_train, usable_test, split, n_eval, exclude_locations, seed)
     usable_train, usable_test = [], []
     for row in _iter_midicaps_rows(source):
         row = dict(row)
@@ -87,6 +93,11 @@ def load_prompts(source: str = "amaai-lab/MidiCaps", split: str = "train",
         pr = Prompt(str(row["caption"]).strip(), t, str(row.get("location", "")))
         is_test = str(row.get("test_set", "")).lower() in ("true", "1")
         (usable_test if is_test else usable_train).append(pr)
+    _PROMPT_CACHE[source] = (tuple(usable_train), tuple(usable_test))
+    return _split_prompts(usable_train, usable_test, split, n_eval, exclude_locations, seed)
+
+
+def _split_prompts(usable_train, usable_test, split, n_eval, exclude_locations, seed):
     rng = random.Random(seed)
     if exclude_locations:
         usable_test = [p for p in usable_test if p.location not in exclude_locations]

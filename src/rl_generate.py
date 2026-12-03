@@ -11,6 +11,7 @@ Used for (1) evaluating any model (base or RL checkpoint) on held-out prompts,
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 from pathlib import Path
 
@@ -44,8 +45,9 @@ def main():
     if a.n_prompts:
         prompts = prompts[: a.n_prompts]
     policy = comp.fresh_policy().eval()
+    proj = copy.deepcopy(comp.projector).eval()     # replaced below if the checkpoint trained its own
     if a.policy_ckpt:
-        P.load_policy_state(policy, a.policy_ckpt, dev)
+        P.load_policy_state(policy, a.policy_ckpt, dev, proj)
     ref = comp.base_gpt if a.policy_ckpt else None
     pool = C.RewardPool(a.reward_workers)
 
@@ -55,7 +57,9 @@ def main():
     for s in range(0, len(jobs), a.batch):
         chunk = jobs[s:s + a.batch]
         caps = [prompts[i].caption for i, _ in chunk]
-        pre = comp.prefix(caps, dev)
+        temb = comp.text_emb(caps, dev)
+        with torch.no_grad():
+            pre = proj(temb)
         ro = P.sample(policy, pre, a.max_steps, a.temperature, a.top_k, a.top_p)
         steps = ro.step_lists()
         scores = pool(steps, [prompts[i].target for i, _ in chunk])
@@ -63,7 +67,7 @@ def main():
         if ref is not None:
             with torch.no_grad():
                 lp_pol = P.sequence_logprob(policy, pre, ro.steps, ro.mask).sum(-1)
-                lp_ref = P.sequence_logprob(ref, pre, ro.steps, ro.mask).sum(-1)
+                lp_ref = P.sequence_logprob(ref, comp.projector(temb), ro.steps, ro.mask).sum(-1)
             kl = (lp_pol - lp_ref).tolist()        # MC estimate of KL(policy || base)
         for (i, j), st, sc, k, L in zip(chunk, steps, scores, kl, ro.lengths.tolist()):
             sc = dict(sc, length=L)

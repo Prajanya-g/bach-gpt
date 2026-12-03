@@ -14,11 +14,15 @@ Options map onto the class readings:
   --clip-high             asymmetric "clip-higher" upper bound (DAPO)
   --drop-flat-groups      skip groups whose rewards are all equal (DAPO dynamic sampling)
   --kl-beta               k3 KL penalty to the base model per step
+  --train-prefix          also train the prefix projector (caption -> 8 conditioning
+                          tokens); the KL reference stays base GPT + base projector
+  --init-ckpt             continue from an RL checkpoint instead of the base model
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import random
 from dataclasses import dataclass
 from pathlib import Path
@@ -52,11 +56,19 @@ def group_advantages(rewards: torch.Tensor, G: int, norm: str = "std", eps: floa
 
 
 def grpo_update(policy, ref, opt, prefix, ro: P.Rollout, adv: torch.Tensor,
-                cfg: GRPOConfig) -> dict:
-    """One GRPO update on a batch of rollouts. adv: (B,) per-sequence advantages."""
+                cfg: GRPOConfig, prefix_fn=None, ref_prefix=None, params=None) -> dict:
+    """One GRPO update on a batch of rollouts. adv: (B,) per-sequence advantages.
+
+    prefix     : (B, K, d) prefixes the rollouts were sampled with.
+    prefix_fn  : optional idx -> (b, K, d) prefixes WITH grad, for a trainable
+                 projector; defaults to prefix[idx] (frozen projector).
+    ref_prefix : prefixes for the frozen reference model; defaults to prefix.
+    params     : parameters to gradient-clip; defaults to the policy's.
+    """
     B = ro.steps.size(0)
+    params = list(policy.parameters()) if params is None else params
     with torch.no_grad():
-        ref_lp = P.sequence_logprob(ref, prefix, ro.steps, ro.mask)
+        ref_lp = P.sequence_logprob(ref, prefix if ref_prefix is None else ref_prefix, ro.steps, ro.mask)
     old_lp = ro.logp
     stats = {"loss": 0.0, "kl": 0.0, "clip_frac": 0.0, "ratio_max": 0.0}
     n_updates = 0
@@ -64,7 +76,8 @@ def grpo_update(policy, ref, opt, prefix, ro: P.Rollout, adv: torch.Tensor,
         perm = torch.randperm(B, device=ro.steps.device)
         for idx in perm.chunk(cfg.minibatches):
             m = ro.mask[idx].float()
-            new_lp = P.sequence_logprob(policy, prefix[idx], ro.steps[idx], ro.mask[idx])
+            pre_mb = prefix[idx] if prefix_fn is None else prefix_fn(idx)
+            new_lp = P.sequence_logprob(policy, pre_mb, ro.steps[idx], ro.mask[idx])
             ratio = torch.exp(new_lp - old_lp[idx])
             A = adv[idx].unsqueeze(1)
             surr = torch.minimum(ratio * A, ratio.clamp(1 - cfg.clip_low, 1 + cfg.clip_high) * A)
@@ -77,7 +90,7 @@ def grpo_update(policy, ref, opt, prefix, ro: P.Rollout, adv: torch.Tensor,
                 loss = (per_step.sum(1) / m.sum(1).clamp(min=1)).mean()
             opt.zero_grad()
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(policy.parameters(), cfg.max_grad_norm)
+            torch.nn.utils.clip_grad_norm_(params, cfg.max_grad_norm)
             opt.step()
             with torch.no_grad():
                 clipped = ((ratio < 1 - cfg.clip_low) | (ratio > 1 + cfg.clip_high)).float()
@@ -106,6 +119,11 @@ def main():
     p.add_argument("--drop-flat-groups", action="store_true")
     p.add_argument("--reward-mode", choices=C.REWARD_MODES, default="full",
                    help="no_gate = remove the validity gate (reward-hacking ablation)")
+    p.add_argument("--train-prefix", action="store_true",
+                   help="also train the prefix projector (the caption -> conditioning tokens layer)")
+    p.add_argument("--prefix-lr", type=float, default=None, help="projector lr; default = --lr")
+    p.add_argument("--init-ckpt", default=None,
+                   help="continue from an RL checkpoint (the KL reference stays the base model)")
     p.add_argument("--eval-every", type=int, default=50)
     p.add_argument("--save-every", type=int, default=100)
     p.add_argument("--out", required=True)
@@ -122,7 +140,19 @@ def main():
     print(f"[grpo] train prompts={len(train)}")
     policy = comp.fresh_policy().eval()           # eval(): dropout off -> exact ratios
     ref = comp.base_gpt
-    opt = torch.optim.AdamW(policy.parameters(), lr=a.lr, weight_decay=0.0)
+    proj = copy.deepcopy(comp.projector).eval()   # the policy's projector; comp.projector stays the reference
+    prefix_trained = False
+    if a.init_ckpt:
+        prefix_trained = P.load_policy_state(policy, a.init_ckpt, dev, proj)
+        print(f"[grpo] continuing from {a.init_ckpt} (trained projector in checkpoint: {prefix_trained})")
+    groups = [{"params": list(policy.parameters()), "lr": a.lr}]
+    if a.train_prefix:
+        prefix_trained = True
+        for q in proj.parameters():
+            q.requires_grad_(True)
+        groups.append({"params": list(proj.parameters()), "lr": a.prefix_lr or a.lr})
+    params = [q for grp in groups for q in grp["params"]]
+    opt = torch.optim.AdamW(groups, weight_decay=0.0)
     cfg = GRPOConfig(clip_low=a.clip, clip_high=a.clip_high or a.clip, kl_beta=a.kl_beta,
                      agg=a.agg, minibatches=a.minibatches)
     pool = C.RewardPool(a.reward_workers)
@@ -131,16 +161,27 @@ def main():
     def quick_eval(it):
         caps = [pr.caption for pr in eval_prompts for _ in range(4)]
         tg = [pr.target for pr in eval_prompts for _ in range(4)]
-        ro = P.sample(policy, comp.prefix(caps, dev), a.max_steps)
+        with torch.no_grad():
+            pre = proj(comp.text_emb(caps, dev))
+        ro = P.sample(policy, pre, a.max_steps)
         log.log(iter=it, **C.summarize(pool(ro.step_lists(), tg), "eval_"),
                 eval_length=float(ro.lengths.float().mean()))
+
+    def save(name, it):
+        ck = {"policy_state_dict": policy.state_dict(), "args": vars(a), "iter": it}
+        if prefix_trained:
+            ck["prefix_state_dict"] = proj.state_dict()
+        torch.save(ck, out / name)
 
     quick_eval(0)
     for it in range(1, a.iters + 1):
         batch = rng.sample(train, a.prompts_per_iter)
         caps = [pr.caption for pr in batch for _ in range(a.group)]
         tgts = [pr.target for pr in batch for _ in range(a.group)]
-        pre = comp.prefix(caps, dev)
+        temb = comp.text_emb(caps, dev)             # frozen CLAP text embedding, no grad
+        with torch.no_grad():
+            pre = proj(temb)                        # what the policy is conditioned on
+            ref_pre = comp.projector(temb)          # what the base model is conditioned on
         ro = P.sample(policy, pre, a.max_steps)
         scores = pool(ro.step_lists(), tgts)
         r = torch.tensor([C.combine(s, a.reward_mode) for s in scores], device=dev)
@@ -150,11 +191,15 @@ def main():
         else:
             if a.drop_flat_groups:
                 idx = keep.nonzero().squeeze(1)
-                pre_u, adv_u = pre[idx], adv[idx]
+                pre_u, ref_u, temb_u, adv_u = pre[idx], ref_pre[idx], temb[idx], adv[idx]
                 ro_u = P.Rollout(ro.steps[idx], ro.mask[idx], ro.logp[idx])
             else:
-                pre_u, adv_u, ro_u = pre, adv, ro
-            st = grpo_update(policy, ref, opt, pre_u, ro_u, adv_u, cfg)
+                pre_u, ref_u, temb_u, adv_u, ro_u = pre, ref_pre, temb, adv, ro
+            prefix_fn = (lambda i: proj(temb_u[i])) if a.train_prefix else None
+            st = grpo_update(policy, ref, opt, pre_u, ro_u, adv_u, cfg,
+                             prefix_fn=prefix_fn, ref_prefix=ref_u, params=params)
+            if prefix_trained:                     # how far the conditioning has moved from the base
+                st["prefix_shift"] = float((pre - ref_pre).norm() / ref_pre.norm().clamp(min=1e-8))
         s = C.summarize(scores)
         log.log(iter=it, **s, train_reward=float(r.mean()), length=float(ro.lengths.float().mean()),
                 entropy_proxy=float(-(ro.logp.sum() / ro.mask.sum())),
@@ -162,8 +207,7 @@ def main():
         if it % a.eval_every == 0:
             quick_eval(it)
         if it % a.save_every == 0 or it == a.iters:
-            torch.save({"policy_state_dict": policy.state_dict(), "args": vars(a), "iter": it},
-                       out / (f"policy_iter{it}.pt" if it != a.iters else "policy_final.pt"))
+            save(f"policy_iter{it}.pt" if it != a.iters else "policy_final.pt", it)
     pool.close()
 
 

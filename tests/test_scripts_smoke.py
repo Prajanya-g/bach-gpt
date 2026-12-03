@@ -17,19 +17,33 @@ import rl_policy as P  # noqa: E402
 from test_rl_policy import tiny  # noqa: E402
 
 
+class FakeProjector(torch.nn.Module):
+    """Stand-in for PrefixProjector: (B, 16) text embedding -> (B, 8, 64) prefix."""
+
+    def __init__(self):
+        super().__init__()
+        torch.manual_seed(7)
+        self.lin = torch.nn.Linear(16, 8 * 64)
+
+    def forward(self, x):
+        return self.lin(x).view(x.size(0), 8, 64) * 0.3
+
+
 class FakeComponents(P.Components):
     def __init__(self):
         g = tiny(block=96)
-        for p in g.parameters():
+        proj = FakeProjector().eval()
+        for p in list(g.parameters()) + list(proj.parameters()):
             p.requires_grad_(False)
-        super().__init__(clap=None, projector=None, base_gpt=g)
+        super().__init__(clap=None, projector=proj, base_gpt=g)
 
     def text_emb(self, captions, device):
         return torch.stack([torch.randn(16, generator=torch.Generator().manual_seed(hash(c) % 2**31))
                             for c in captions])
 
+    @torch.no_grad()
     def prefix(self, captions, device):
-        return self.text_emb(captions, device).view(len(captions), 8, 2).repeat(1, 1, 32) * 0.3
+        return self.projector(self.text_emb(captions, device))
 
 
 PROMPTS = [C.Prompt(f"song {i}", R.Target(i % 12, bool(i % 2), frozenset({0, 16})), f"loc{i}") for i in range(40)]
@@ -48,6 +62,18 @@ class _SerialPool:
 
     def close(self):
         pass
+
+
+class _RandomPool(_SerialPool):
+    """A random tiny model scores 0 on everything, which gives zero advantages and
+    so zero gradients. Random scores make the update path actually run."""
+
+    def __call__(self, steps, targets):
+        out = super().__call__(steps, targets)
+        g = torch.Generator().manual_seed(len(steps))
+        for s, k in zip(out, torch.rand(len(out), generator=g).tolist()):
+            s.update(key=k, instruments=k, valid=1.0, reward=k)
+        return out
 
 
 def run(monkeypatch, mod, argv):
@@ -88,3 +114,27 @@ def test_generate_dpo_grpo_end_to_end(monkeypatch, tmp_path):
     run(monkeypatch, rl_generate, ["--split", "eval", "--n", "2", "--max-steps", "40",
                                    "--policy-ckpt", str(out / "policy_final.pt"), "--out", str(ev)])
     assert "kl_to_base" in json.loads((ev / "summary.json").read_text())
+    assert "prefix_state_dict" not in torch.load(out / "policy_final.pt", weights_only=True)
+
+    # Train the prefix projector too, continuing from the frozen-projector checkpoint.
+    monkeypatch.setattr(C, "RewardPool", lambda workers=0: _RandomPool())
+    pre = tmp_path / "grpo_prefix"
+    run(monkeypatch, rl_grpo, ["--iters", "3", "--prompts-per-iter", "4", "--group", "4", "--max-steps", "40",
+                               "--eval-every", "2", "--save-every", "2", "--train-prefix", "--prefix-lr", "1e-3",
+                               "--init-ckpt", str(out / "policy_final.pt"), "--out", str(pre)])
+    ck = torch.load(pre / "policy_final.pt", weights_only=True)
+    base_w = FakeComponents().projector.lin.weight
+    assert not torch.equal(ck["prefix_state_dict"]["lin.weight"], base_w)      # the projector moved
+    recs = [json.loads(l) for l in (pre / "log.jsonl").read_text().splitlines()]
+    assert any(r.get("prefix_shift", 0) > 0 for r in recs)
+
+    # A further run continues from it and keeps its projector; eval uses it.
+    cont = tmp_path / "grpo_prefix_cont"
+    run(monkeypatch, rl_grpo, ["--iters", "1", "--prompts-per-iter", "4", "--group", "4", "--max-steps", "40",
+                               "--init-ckpt", str(pre / "policy_final.pt"), "--out", str(cont)])
+    ck2 = torch.load(cont / "policy_final.pt", weights_only=True)
+    assert torch.equal(ck2["prefix_state_dict"]["lin.weight"], ck["prefix_state_dict"]["lin.weight"])
+    ev2 = tmp_path / "ev_prefix"
+    run(monkeypatch, rl_generate, ["--split", "eval", "--n", "2", "--max-steps", "40",
+                                   "--policy-ckpt", str(pre / "policy_final.pt"), "--out", str(ev2)])
+    assert "kl_to_base" in json.loads((ev2 / "summary.json").read_text())

@@ -15,6 +15,7 @@ caption's key and instruments, and compares against best-of-N.
 | `src/rl_dpo.py` | DPO / IPO / R-DPO on verifier-ranked pairs |
 | `src/rl_grpo.py` | GRPO (+ Dr. GRPO / DAPO variants, KL, reward-hacking ablation) |
 | `src/rl_report.py` | One results table (mean ± sd over seeds) + training curves |
+| `src/rl_independent_eval.py` | Re-scores saved samples with checks the reward never saw: CLAP caption retrieval and a second key detector |
 | `slurm/rl/` | Setup + one job per stage |
 | `tests/` | 42 tests: verifier, log-prob exactness, GRPO raises a toy reward, end-to-end script runs |
 
@@ -61,6 +62,8 @@ scripts; change it if your allocation uses another.
 | `dapo` | DAPO-style: clip-higher, drop flat groups, token-level loss, no KL |
 | `grpo_kl0`, `grpo_kl01` | KL leash off / strong: reward vs. drift trade-off |
 | `grpo_nogate` | Validity gate removed: the reward-hacking demonstration |
+| `grpo_main_s1`, `_s2` (`06_seeds`) | Extra seeds of the main config (lr 1e-5, 16 captions x 8, 500 iters) |
+| `grpo_prefix_plr*_s*` (`07_prefix`) | Same config with the prefix projector trained too (`--train-prefix`), paired by seed with `06_seeds`: is the frozen conditioning layer the ceiling? |
 
 What to watch in the logs: `eval_reward`, `eval_valid` (falling = hacking), `kl`,
 `eval_length` (R-DPO story), `chosen_logratio` and `rejected_logratio` both falling (likelihood displacement),

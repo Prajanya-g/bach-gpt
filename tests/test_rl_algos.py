@@ -65,3 +65,67 @@ def test_best_of_n_estimator():
     import itertools
     exp = sum(max(p) for p in itertools.combinations(rs, 2)) / 6
     assert math.isclose(C.best_of_n([rs], ns=(2,))["best_of_2"], exp)
+
+
+class _Proj(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        torch.manual_seed(11)
+        self.lin = torch.nn.Linear(16, 8 * 64)
+
+    def forward(self, x):
+        return self.lin(x).view(x.size(0), 8, 64) * 0.3
+
+
+def test_trainable_prefix_ratio_is_one_and_gradients_reach_projector():
+    """With a trainable projector the importance ratio must still start at exactly 1,
+    and the update must move the projector."""
+    torch.manual_seed(0)
+    policy = tiny(seed=0)
+    for p_ in policy.parameters():
+        p_.requires_grad_(True)
+    ref, proj, base_proj = copy.deepcopy(policy), _Proj(), _Proj()
+    temb = torch.randn(4, 16).repeat_interleave(8, 0)
+    with torch.no_grad():
+        pre, ref_pre = proj(temb), base_proj(temb)
+    ro = P.sample(policy, pre, 24)
+    new_lp = P.sequence_logprob(policy, proj(temb), ro.steps, ro.mask)
+    assert torch.allclose(new_lp, ro.logp, atol=1e-4)
+    params = list(policy.parameters()) + list(proj.parameters())
+    opt = torch.optim.AdamW(params, lr=1e-3)
+    before = proj.lin.weight.detach().clone()
+    adv, _ = G.group_advantages(torch.rand(32), 8, "std")
+    st = G.grpo_update(policy, ref, opt, pre, ro, adv, G.GRPOConfig(), prefix_fn=lambda i: proj(temb[i]),
+                       ref_prefix=ref_pre, params=params)
+    assert not torch.equal(proj.lin.weight, before)
+    assert st["ratio_max"] < 3.0
+
+
+def test_grpo_can_learn_through_the_prefix_alone():
+    """GPT frozen, only the projector trains: the toy reward must still go up.
+    (A random tiny GPT barely listens to its prefix, so the effect is small:
+    0.061 -> ~0.089 here; the check is on direction.)"""
+    torch.manual_seed(0)
+    policy = tiny(seed=0)                       # stays frozen: not in the optimizer
+    ref, proj = copy.deepcopy(policy), _Proj()
+    opt = torch.optim.AdamW(proj.parameters(), lr=3e-2)
+    cfg = G.GRPOConfig(kl_beta=0.0, minibatches=2)
+    temb = torch.randn(4, 16).repeat_interleave(8, 0)
+
+    def reward(ro):
+        return ((ro.steps[..., 0] == STEP_NOTE) & ro.mask).sum(1).float() / ro.mask.sum(1).clamp(min=1)
+
+    def avg():
+        with torch.no_grad():
+            return torch.stack([reward(P.sample(policy, proj(temb), 24)).mean() for _ in range(8)]).mean()
+
+    before = avg()
+    for _ in range(120):
+        with torch.no_grad():
+            pre = proj(temb)
+        ro = P.sample(policy, pre, 24)
+        adv, _ = G.group_advantages(reward(ro), 8, "std")
+        G.grpo_update(policy, ref, opt, pre, ro, adv, cfg, prefix_fn=lambda i: proj(temb[i]),
+                      ref_prefix=pre, params=list(proj.parameters()))
+    after = avg()
+    assert after > before + 0.01, (before, after)

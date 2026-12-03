@@ -250,6 +250,13 @@ def load_components(gpt_ckpt: str, clap_ckpt: str, prefix_ckpt: str, device,
     return Components(clap, projector, gpt)
 
 
-def load_policy_state(gpt, path: str, device) -> None:
+def load_policy_state(gpt, path: str, device, projector=None) -> bool:
+    """Load an RL checkpoint into gpt. If the checkpoint carries a trained prefix
+    projector and `projector` is given, load that too (in place).
+    Returns True when a trained projector was loaded."""
     ck = torch.load(path, map_location=device, weights_only=True)
     gpt.load_state_dict(ck["policy_state_dict"] if "policy_state_dict" in ck else ck)
+    if projector is not None and isinstance(ck, dict) and "prefix_state_dict" in ck:
+        projector.load_state_dict(ck["prefix_state_dict"])
+        return True
+    return False

@@ -160,14 +160,21 @@ def sample(gpt, prefix: torch.Tensor, max_steps: int, temperature: float = 1.0,
     pad_step = sent.clone()
     pad_step[0] = STEP_PAD
     all_steps, all_mask, all_logp = [], [], []
+    truncated = temperature != 1.0 or top_k > 0 or top_p < 1.0
     for _ in range(max_steps):
         chosen, lps = [], []
         for a in range(N_AXES):
-            la = _process_logits(logits[a][:, -1, :].float(), temperature, top_k, top_p)
+            la = logits[a][:, -1, :].float()
+            if truncated and la.device.type == "mps":
+                # The truncation ops (topk / sort / cumsum / scatter) made memory
+                # balloon on a Mac when run on MPS (cause not isolated). These
+                # tensors are tiny (B x vocab), so truncate and sample on the CPU.
+                la = la.cpu()
+            la = _process_logits(la, temperature, top_k, top_p)
             logprobs = F.log_softmax(la, dim=-1)
             v = torch.multinomial(logprobs.exp(), 1).squeeze(-1)
-            chosen.append(v)
-            lps.append(logprobs.gather(-1, v.unsqueeze(-1)).squeeze(-1))
+            chosen.append(v.to(device))
+            lps.append(logprobs.gather(-1, v.unsqueeze(-1)).squeeze(-1).to(device))
         step = torch.stack(chosen, -1)                       # (B, N_AXES)
         act = active_mask(step[:, 0])
         step = torch.where(act, step, sent.expand_as(step))
